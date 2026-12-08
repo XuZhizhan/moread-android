@@ -27,12 +27,43 @@ const urlFor = (rel) => {
   return BASE + '/' + clean + (clean.includes('?') ? '&' : '?') + 'sharecode=' + encodeURIComponent(SHARE);
 };
 
+/* 抓一个文件。带重试——理由不是「保险起见」，是实打实的教训：
+   2026-12-08 build-64 在 Actions 上因为一次 `fetch failed` 直接失败，整个构建白跑。
+   跨境访问这个域名，偶发 DNS / TLS 抖动是常态，而这里要抓 90 多个文件，
+   任何一个抖一下就全废。HTTP 4xx 不重试：那是确定的答案，重试只是浪费时间。
+   超时用 AbortSignal.timeout，避免连接挂住（挂住比报错难查十倍）。 */
+const GET_TIMEOUT_MS = 20000;
+const GET_TRIES = 3;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 async function get(rel) {
-  const res = await fetch(urlFor(rel), { redirect: 'follow' });
-  if (!res.ok) throw new Error('抓取失败 ' + rel + ' → HTTP ' + res.status);
-  const buf = Buffer.from(await res.arrayBuffer());
-  if (!buf.length) throw new Error('抓到空文件 ' + rel);
-  return buf;
+  const url = urlFor(rel);
+  let last = null;
+  for (let attempt = 1; attempt <= GET_TRIES; attempt++) {
+    try {
+      const signal = (typeof AbortSignal !== 'undefined' && AbortSignal.timeout)
+        ? AbortSignal.timeout(GET_TIMEOUT_MS) : undefined;
+      const res = await fetch(url, { redirect: 'follow', signal });
+      if (!res.ok) {
+        const err = new Error('HTTP ' + res.status);
+        err.http = res.status;
+        throw err;
+      }
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (!buf.length) throw new Error('空响应');
+      return buf;
+    } catch (e) {
+      last = e;
+      if (e.http >= 400 && e.http < 500) break;          // 4xx 是确定答案，重试无意义
+      if (attempt < GET_TRIES) await sleep(700 * attempt);
+    }
+  }
+  /* 底层原因必须露出来。只有 `fetch failed` 一句话，等于把 ENOTFOUND（域名没了）
+     和 ECONNRESET（链路抖动）混成同一个症状，两种病的处置完全不同。 */
+  const code = last && last.cause && (last.cause.code || last.cause.message);
+  throw new Error('抓取 ' + rel + ' 失败：' + (last && last.message ? last.message : String(last))
+    + (code ? '（' + code + '）' : '') + '，已试 ' + GET_TRIES + ' 次');
 }
 
 async function put(rel, buf) {
@@ -55,7 +86,7 @@ async function main() {
   };
   const precache = grab('MOREAD_PRECACHE');
   const lazy = grab('MOREAD_LAZY');
-  const version = (man.match(/__MOREAD_VERSION__\s*=\s*'([^']+)'/) || [])[1] || '?';
+  const version = (man.match(/__MOREAD_VERSION__\\s*=\\s*'([^']+)'/) || [])[1] || '?';
 
   /* 2) SW 本体与清单自己不在 precache 列表里（清单是 build 之后才生成的），单列 */
   const extras = ['sw.js', 'precache-manifest.js'];
